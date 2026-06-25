@@ -187,6 +187,19 @@ type Service struct {
 	// keeps the factor near epsilon until the window is genuinely near its cap.
 	subsidyEpsilon float64
 	subsidyGamma   float64
+	// usageBypassDefault is a deployment-wide fallback for the subscription
+	// usage-bypass gate, applied when no per-installation UsageBypassConfig is
+	// present on the request context. Lets self-hosted deployments (which have
+	// no installation control plane) enable the gate via the
+	// ROUTER_USAGE_BYPASS_THRESHOLD env knob. nil = no deployment-wide default;
+	// a present per-installation config (managed) always takes precedence.
+	usageBypassDefault *UsageBypassConfig
+	// subExhaustionFailover, when true, retries a subscription-served turn that
+	// the upstream rate-limited (429) on a paid credential (deployment key or
+	// BYOK) for the same provider instead of surfacing the 429. Opt-in
+	// (ROUTER_SUBSCRIPTION_EXHAUSTION_FAILOVER) because the retry spends money:
+	// in managed mode the paid turn debits at cost; self-hosted has no billing.
+	subExhaustionFailover bool
 }
 
 // pinSessionTTL mirrors Anthropic's prompt-cache TTL on Sonnet/Haiku/Opus 4.5+
@@ -1988,6 +2001,17 @@ func (s *Service) ProxyMessages(ctx context.Context, body []byte, w http.Respons
 		baselineModel != decision.Model &&
 		baselineKnown && baselineCatalog.PrimaryProvider() == providers.ProviderAnthropic
 
+	// Subscription-exhaustion failover eligibility (opt-in): the turn is served
+	// on the caller's own Claude subscription and a paid credential (deployment
+	// key or BYOK) exists for the same provider to retry on. Computed
+	// pre-dispatch so the primary dispatch defers its 429 exhaustion flush to us,
+	// exactly like baselineEligible. Mutually exclusive with baselineEligible —
+	// that path requires a non-Anthropic routed provider, a subscription turn is
+	// always Anthropic-served.
+	subExhaustionEligible := s.subExhaustionFailover &&
+		servedOnSubscription(ctx) &&
+		s.providerHasPaidCredential(ctx, decision.Provider)
+
 	primaryProvider := decision.Provider
 	var winnerIdx int
 	winnerIdx, proxyErr = s.dispatchWithFallback(ctx, failoverInputs{
@@ -1999,7 +2023,7 @@ func (s *Service) ProxyMessages(ctx context.Context, body []byte, w http.Respons
 		bindings:               bindings,
 		attempt:                attempt,
 		flushErr:               flushUpstreamErrorAsAnthropic,
-		deferFlushOnExhaustion: baselineEligible,
+		deferFlushOnExhaustion: baselineEligible || subExhaustionEligible,
 	})
 
 	// The routed model's bindings all failed with a fault a different model
@@ -2009,6 +2033,7 @@ func (s *Service) ProxyMessages(ctx context.Context, body []byte, w http.Respons
 	// reflects the binding that actually served.
 	baselineFailoverUsed := false
 	baselineAttempted := false
+	subExhaustionUsed := false
 	if baselineEligible && proxyErr != nil && !preludeBuf.Committed() &&
 		(providers.IsRetryable(proxyErr) || providers.IsUpstreamModelNotFound(proxyErr)) {
 		baselineDecision := decision
@@ -2063,6 +2088,48 @@ func (s *Service) ProxyMessages(ctx context.Context, body []byte, w http.Respons
 		// We deferred the primary's exhaustion flush but didn't run the baseline
 		// (response committed mid-stream, or a non-failoverable error). Surface
 		// the original upstream error envelope now.
+		flushUpstreamErrorAsAnthropic(contentSink, proxyErr)
+	}
+
+	// Subscription-exhaustion failover: the subscription upstream rate-limited
+	// the turn (429). Retry the same model on the paid credential instead of
+	// surfacing the 429 — billed at cost in managed mode, free when self-hosted.
+	// The 429 already primed the usage observer, so the usage-bypass gate and
+	// subsidy back off on later turns; this rescues the turn that discovered the
+	// cap. Gated on nothing having reached the client yet.
+	if subExhaustionEligible && proxyErr != nil && !preludeBuf.Committed() &&
+		upstreamStatus(proxyErr) == http.StatusTooManyRequests {
+		paidCtx := s.demoteToPaid(ctx, decision.Provider)
+		if servedOnSubscription(paidCtx) {
+			// Demotion didn't drop the subscription (shouldn't happen given the
+			// paid-credential guard) — surface the original 429 rather than
+			// retry into the same rate-limited credential.
+			flushUpstreamErrorAsAnthropic(contentSink, proxyErr)
+		} else {
+			paidBindings := s.resolveBindingsForDispatch(paidCtx, decision)
+			log.Warn("Subscription-exhaustion failover: subscription rate-limited (429), retrying on paid credential",
+				"model", decision.Model,
+				"provider", decision.Provider)
+			preludeBuf.Discard()
+			winnerIdx, proxyErr = s.dispatchWithFallback(paidCtx, failoverInputs{
+				w:               contentSink,
+				buf:             preludeBuf,
+				initialDecision: decision,
+				bindings:        paidBindings,
+				attempt:         attempt,
+				flushErr:        flushUpstreamErrorAsAnthropic,
+			})
+			// Billing + telemetry read served-on-subscription / pricing from ctx
+			// and bindings; point them at the paid credential that served.
+			ctx = paidCtx
+			bindings = paidBindings
+			subExhaustionUsed = true
+		}
+	} else if subExhaustionEligible && proxyErr != nil {
+		// We deferred the primary's exhaustion flush but aren't retrying (a
+		// non-429 error, or the response committed mid-stream). Surface the
+		// original upstream error now. No-op for an already-flushed
+		// *UpstreamStatusError (committed mid-stream).
 		flushUpstreamErrorAsAnthropic(contentSink, proxyErr)
 	}
 
@@ -2137,7 +2204,8 @@ func (s *Service) ProxyMessages(ctx context.Context, body []byte, w http.Respons
 		String("dispatch.final_provider", finalProvider).
 		Int64("dispatch.fallback_attempts", int64(winnerIdx)).
 		Bool("dispatch.failover_used", finalProvider != primaryProvider).
-		Bool("dispatch.baseline_failover", baselineFailoverUsed)
+		Bool("dispatch.baseline_failover", baselineFailoverUsed).
+		Bool("dispatch.subscription_exhaustion_failover", subExhaustionUsed)
 	applyPlannerAttrs(upstreamBuilder, routeRes)
 	addTimingAttrs(ctx, upstreamBuilder)
 

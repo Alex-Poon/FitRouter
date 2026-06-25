@@ -52,6 +52,29 @@ func (s *Service) WithUsageObserver(obs *usage.Observer) *Service {
 	return s
 }
 
+// WithUsageBypassDefault sets a deployment-wide default for the subscription
+// usage-bypass gate (see usage_bypass.go). threshold is the [0,1] utilization
+// at/above which the gate disengages. The composition root calls it from
+// ROUTER_USAGE_BYPASS_THRESHOLD so self-hosted deployments — which have no
+// per-installation control plane — can enable the gate. A per-installation
+// config carried on the request context still takes precedence. Requires the
+// usage observer to be wired (WithUsageObserver); without it the gate no-ops.
+func (s *Service) WithUsageBypassDefault(threshold float64) *Service {
+	t := min(1, max(0, threshold))
+	s.usageBypassDefault = &UsageBypassConfig{Enabled: true, Threshold: &t}
+	return s
+}
+
+// WithSubscriptionExhaustionFailover toggles retrying a subscription-served turn
+// that the upstream rate-limited (429) on a paid credential for the same
+// provider, instead of surfacing the 429 (see service.go's ProxyMessages
+// exhaustion-failover block). Off by default; the composition root enables it
+// from ROUTER_SUBSCRIPTION_EXHAUSTION_FAILOVER.
+func (s *Service) WithSubscriptionExhaustionFailover(enabled bool) *Service {
+	s.subExhaustionFailover = enabled
+	return s
+}
+
 // presentSubscriptionTokens returns the caller's Codex and Claude subscription
 // tokens, "" when absent. It sources each from BOTH the dedicated
 // X-Weave-*-Subscription headers (the opencode dual-sub path) AND the inbound

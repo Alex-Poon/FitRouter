@@ -55,7 +55,7 @@ func (s *Service) usageBypassDecision(ctx context.Context, headers http.Header, 
 // normal routing path (scorer + subscription-aware cost discounting) takes over,
 // so the caller starts conserving their remaining quota.
 func (s *Service) usageBypassEngaged(ctx context.Context, headers http.Header, req router.Request) bool {
-	cfg, ok := usageBypassFromContext(ctx)
+	cfg, ok := s.resolveUsageBypassConfig(ctx)
 	if !ok || s.usageObserver == nil {
 		return false
 	}
@@ -85,6 +85,55 @@ func (s *Service) usageBypassEngaged(ctx context.Context, headers http.Header, r
 	}
 	util := max(snap.Primary.UsedPercent, snap.Secondary.UsedPercent)
 	return util < threshold
+}
+
+// resolveUsageBypassConfig returns the usage-bypass config governing this
+// request and whether the gate is enabled. A per-installation config carried on
+// ctx (managed mode, set by the auth middleware) takes precedence; absent one,
+// the deployment-wide default (ROUTER_USAGE_BYPASS_THRESHOLD, self-hosted) is
+// used. Returns (zero, false) when neither is enabled.
+func (s *Service) resolveUsageBypassConfig(ctx context.Context) (UsageBypassConfig, bool) {
+	if cfg, ok := usageBypassFromContext(ctx); ok {
+		return cfg, true
+	}
+	if s.usageBypassDefault != nil && s.usageBypassDefault.Enabled {
+		return *s.usageBypassDefault, true
+	}
+	return UsageBypassConfig{}, false
+}
+
+// providerHasPaidCredential reports whether a non-subscription credential the
+// router can authenticate with — a deployment env key or a per-request BYOK key
+// — is available for provider. Used to gate subscription-exhaustion failover:
+// without a paid credential there is nothing to fall back to, so the upstream
+// 429 must surface unchanged.
+func (s *Service) providerHasPaidCredential(ctx context.Context, provider string) bool {
+	if s.deploymentKeyedProviders != nil {
+		if _, ok := s.deploymentKeyedProviders[provider]; ok {
+			return true
+		}
+	}
+	if byok := BuildCredentialsMap(externalKeysFromContext(ctx)); byok != nil {
+		if byok[provider] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// demoteToPaid returns a context with every subscription credential source
+// stripped, then re-resolves credentials for provider against an EMPTY header
+// set so neither the ctx-stashed subscription token (managed) nor an inbound
+// subscription bearer (self-hosted Claude Code) is re-selected. The result
+// resolves to BYOK when present, else the deployment key — i.e. servedOnSubscription
+// is false. Mirrors dispatchWithFallback's empty-header re-resolution for
+// fallback attempts.
+func (s *Service) demoteToPaid(ctx context.Context, provider string) context.Context {
+	ctx = context.WithValue(ctx, AnthropicSubscriptionContextKey{}, "")
+	ctx = context.WithValue(ctx, OpenAISubscriptionContextKey{}, "")
+	ctx = context.WithValue(ctx, OpenAIAccountIDContextKey{}, "")
+	ctx = clearCredentials(ctx)
+	return resolveAndInjectCredentials(ctx, provider, http.Header{})
 }
 
 // bypassToAnthropic proxies an inbound Anthropic-Messages request straight to

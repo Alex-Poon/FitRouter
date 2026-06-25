@@ -724,6 +724,36 @@ func main() {
 		logger.Info("Usage observer wired; subscription-aware cost discount disabled", "observation_ttl", subscriptionTTL)
 	}
 
+	// ROUTER_USAGE_BYPASS_THRESHOLD enables a deployment-wide subscription
+	// usage-bypass default (internal/proxy/usage_bypass.go): while the caller's
+	// Claude subscription utilization is below this [0,1] threshold, a turn
+	// requesting an Anthropic model is served straight to the subscription
+	// instead of routed (and not billed). Self-hosted only — managed mode drives
+	// the gate per-installation from the control plane, and a deployment-wide
+	// default would bypass billing for installations that never opted in. Unset
+	// = off; the per-installation config (managed) always takes precedence.
+	if deploymentMode == server.DeploymentModeSelfHosted {
+		if raw := config.GetOr("ROUTER_USAGE_BYPASS_THRESHOLD", ""); raw != "" {
+			if v, err := strconv.ParseFloat(raw, 64); err == nil {
+				proxySvc = proxySvc.WithUsageBypassDefault(v)
+				logger.Info("Subscription usage-bypass default enabled", "threshold", v)
+			} else {
+				logger.Warn("Ignoring ROUTER_USAGE_BYPASS_THRESHOLD: not a number", "value", raw, "err", err)
+			}
+		}
+	}
+
+	// ROUTER_SUBSCRIPTION_EXHAUSTION_FAILOVER retries a subscription-served turn
+	// the upstream rate-limited (429) on a paid credential (deployment key or
+	// BYOK) for the same provider instead of surfacing the 429. Off by default:
+	// the retry spends money — in managed mode the paid turn debits at cost;
+	// self-hosted has no billing. Requires a paid credential to be configured
+	// for the provider, else the 429 surfaces unchanged.
+	if config.GetOr("ROUTER_SUBSCRIPTION_EXHAUSTION_FAILOVER", "false") == "true" {
+		proxySvc = proxySvc.WithSubscriptionExhaustionFailover(true)
+		logger.Info("Subscription-exhaustion failover enabled")
+	}
+
 	// APM (SigNoz) — adds standard HTTP server spans and Go runtime metrics
 	// to the same OTel resource shape as the rest of the Weave services.
 	// No-op when WV_APM_OTLP_ENDPOINT is unset. Flushed explicitly in the
